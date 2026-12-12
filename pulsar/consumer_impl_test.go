@@ -19,6 +19,7 @@ package pulsar
 
 import (
 	"testing"
+	"time"
 
 	"github.com/apache/pulsar-client-go/pulsar/internal"
 	"github.com/apache/pulsar-client-go/pulsar/log"
@@ -41,8 +42,9 @@ func TestReconsumeLaterCountsMessageSentToDlq(t *testing.T) {
 	require.NotNil(t, metrics)
 
 	dlq := &dlqRouter{
-		policy:    &DLQPolicy{MaxDeliveries: 2, DeadLetterTopic: topic + "-DLQ"},
-		messageCh: make(chan ConsumerMessage, 1),
+		policy: &DLQPolicy{MaxDeliveries: 2, DeadLetterTopic: topic + "-DLQ"},
+		// Unbuffered, like the channel newDlqRouter creates.
+		messageCh: make(chan ConsumerMessage),
 	}
 
 	c := &consumer{
@@ -68,15 +70,33 @@ func TestReconsumeLaterCountsMessageSentToDlq(t *testing.T) {
 		},
 	}
 
-	c.ReconsumeLaterWithCustomProperties(msg, map[string]string{}, 0)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.ReconsumeLaterWithCustomProperties(msg, map[string]string{}, 0)
+	}()
+
+	// Until the DLQ router takes the message, it must not be counted.
+	select {
+	case <-done:
+		t.Fatal("ReconsumeLaterWithCustomProperties returned before the DLQ router took the message")
+	case <-time.After(100 * time.Millisecond):
+	}
+	assert.Equal(t, float64(0), dlqMessagesTotal(t, registry))
 
 	// The message must have been handed to the DLQ router.
 	select {
 	case cm := <-dlq.Chan():
 		require.NotNil(t, cm.Message)
 		assert.Equal(t, "4", cm.Message.Properties()[SysPropertyReconsumeTimes])
-	default:
+	case <-time.After(5 * time.Second):
 		t.Fatal("ReconsumeLaterWithCustomProperties did not send the message to the DLQ router")
+	}
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ReconsumeLaterWithCustomProperties did not return after the DLQ router took the message")
 	}
 
 	// The DLQ counter must reflect the message that was sent to the DLQ.
