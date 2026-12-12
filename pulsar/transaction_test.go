@@ -21,10 +21,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"testing"
 	"time"
 
+	"github.com/apache/pulsar-client-go/pulsar/internal"
 	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
+	"github.com/apache/pulsar-client-go/pulsar/log"
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -613,4 +617,100 @@ func TestTxn_ConnReconnect(t *testing.T) {
 func TestTxn_txnStateErrorMessage(t *testing.T) {
 	expected := "Expected transaction state: TxnOpen, actual: TxnTimeout"
 	assert.Equal(t, expected, txnStateErrorMessage(TxnOpen, TxnTimeout))
+}
+
+// newTxnWithFakeCoordinator creates a transaction whose transaction coordinator
+// answers every END_TXN request with the next error from replies, where nil means
+// success. The last reply is repeated for any further request. No broker
+// connection is used.
+func newTxnWithFakeCoordinator(t *testing.T, replies ...error) *transaction {
+	t.Helper()
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+	tc := &transactionCoordinatorClient{
+		client:    &client{operationTimeout: 30 * time.Second},
+		semaphore: internal.NewSemaphore(1000),
+		log:       log.NewLoggerWithLogrus(logger),
+	}
+	handler := &transactionHandler{tc: tc, requestCh: make(chan any)}
+	tc.handlers = []*transactionHandler{handler}
+	t.Cleanup(func() { close(handler.requestCh) })
+	go func() {
+		next := 0
+		for req := range handler.requestCh {
+			op, ok := req.(*endTxnOp)
+			if !ok {
+				continue
+			}
+			err := replies[len(replies)-1]
+			if next < len(replies) {
+				err = replies[next]
+				next++
+			}
+			op.errCh <- err
+			close(op.errCh)
+		}
+	}()
+	return newTransaction(TxnID{MostSigBits: 0, LeastSigBits: 42}, tc, txnTimeout)
+}
+
+// TestTxn_CommitCanRetryAfterRetryableError verifies that when Commit gets a
+// non-final END_TXN error from the coordinator (here a timeout), the
+// transaction goes back to TxnOpen and the application can retry Commit.
+// See https://github.com/apache/pulsar-client-go/issues/1687.
+func TestTxn_CommitCanRetryAfterRetryableError(t *testing.T) {
+	txn := newTxnWithFakeCoordinator(t, newError(TimeoutError, "timeout"), nil)
+
+	err := txn.Commit(context.Background())
+	require.Error(t, err, "Commit should return the coordinator's error")
+	var e *Error
+	require.True(t, errors.As(err, &e) && e.Result() == TimeoutError,
+		fmt.Sprintf("Commit should return the TimeoutError from the coordinator, got %v", err))
+
+	// The retryable error must not leave the transaction stuck in TxnCommitting.
+	assert.Equal(t, TxnOpen, txn.GetState(),
+		"after a retryable END_TXN error the transaction should be TxnOpen again")
+
+	// The application can retry Commit and the retry reaches the coordinator.
+	err = txn.Commit(context.Background())
+	assert.NoError(t, err, "retrying Commit after a retryable error should succeed")
+	assert.Equal(t, TxnCommitted, txn.GetState())
+}
+
+// TestTxn_AbortCanRetryAfterRetryableError verifies that when Abort gets a
+// non-final END_TXN error from the coordinator (here a timeout), the
+// transaction goes back to TxnOpen and the application can retry Abort.
+// See https://github.com/apache/pulsar-client-go/issues/1687.
+func TestTxn_AbortCanRetryAfterRetryableError(t *testing.T) {
+	txn := newTxnWithFakeCoordinator(t, newError(TimeoutError, "timeout"), nil)
+
+	err := txn.Abort(context.Background())
+	require.Error(t, err, "Abort should return the coordinator's error")
+	var e *Error
+	require.True(t, errors.As(err, &e) && e.Result() == TimeoutError,
+		fmt.Sprintf("Abort should return the TimeoutError from the coordinator, got %v", err))
+
+	// The retryable error must not leave the transaction stuck in TxnAborting.
+	assert.Equal(t, TxnOpen, txn.GetState(),
+		"after a retryable END_TXN error the transaction should be TxnOpen again")
+
+	// The application can retry Abort and the retry reaches the coordinator.
+	err = txn.Abort(context.Background())
+	assert.NoError(t, err, "retrying Abort after a retryable error should succeed")
+	assert.Equal(t, TxnAborted, txn.GetState())
+}
+
+// TestTxn_AbortAfterRetryableCommitError verifies that when Commit gets a
+// non-final END_TXN error from the coordinator, the application can abort the
+// transaction instead of retrying the commit.
+// See https://github.com/apache/pulsar-client-go/issues/1687.
+func TestTxn_AbortAfterRetryableCommitError(t *testing.T) {
+	txn := newTxnWithFakeCoordinator(t, newError(TimeoutError, "timeout"), nil)
+
+	err := txn.Commit(context.Background())
+	require.Error(t, err, "Commit should return the coordinator's error")
+
+	err = txn.Abort(context.Background())
+	assert.NoError(t, err, "aborting after a retryable Commit error should succeed")
+	assert.Equal(t, TxnAborted, txn.GetState())
 }

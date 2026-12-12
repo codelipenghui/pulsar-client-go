@@ -113,6 +113,9 @@ func (txn *transaction) Commit(ctx context.Context) error {
 			return err
 		}
 		txn.opsFlow <- true
+		// The error is retryable: put the transaction back to TxnOpen so that
+		// the application can commit or abort it again.
+		txn.state.CompareAndSwap(int32(TxnCommitting), int32(TxnOpen))
 	}
 	return err
 }
@@ -144,6 +147,9 @@ func (txn *transaction) Abort(ctx context.Context) error {
 			return err
 		}
 		txn.opsFlow <- true
+		// The error is retryable: put the transaction back to TxnOpen so that
+		// the application can commit or abort it again.
+		txn.state.CompareAndSwap(int32(TxnAborting), int32(TxnOpen))
 	}
 	return err
 }
